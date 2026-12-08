@@ -467,6 +467,76 @@ class CompactTests(unittest.TestCase):
                         and tools[1].startswith("[earlier tool output omitted"))
         self.assertEqual(tools[-1], "X" * 3000)
 
+    @staticmethod
+    def _agentic_args():
+        return type("A", (), {"dir": tempfile.mkdtemp(), "yolo": True, "think": "low", "ctx": 1000,
+                              "model": "m", "max_out": 100, "show_thinking": False, "host": "", "sandbox": False})()
+
+    def test_compact_single_turn_agentic_frees_old_tool_output(self):
+        # Regression: a -p run has ONE user message (the task). Compaction keyed only on user-turn
+        # boundaries freed nothing here and context grew until Ollama rejected it. It must now trim.
+        s = lcode.Session(self._agentic_args())
+        s.messages.append({"role": "user", "content": "task"})
+        for _ in range(10):  # 10 assistant/tool steps, one user turn total
+            s.messages += [{"role": "assistant", "content": "", "tool_calls": [tc("read_file", path="x")]},
+                           {"role": "tool", "tool_name": "read_file", "content": "X" * 3000}]
+        s.last_prompt_tokens = 900  # over 0.75 * ctx
+        s.compact()
+        tools = [m["content"] for m in s.messages if m["role"] == "tool"]
+        omitted = [t for t in tools if t.startswith("[earlier tool output omitted")]
+        full = [t for t in tools if t == "X" * 3000]
+        self.assertTrue(omitted, "single-turn compaction must omit old tool output")   # the bug: this was empty
+        self.assertTrue(full, "recent tool output must be kept in full")
+        # the task itself is never dropped
+        self.assertEqual([m["content"] for m in s.messages if m["role"] == "user"][0], "task")
+
+    def test_compact_trims_old_tool_call_arguments(self):
+        # The model's big python heredocs live in assistant tool_calls arguments, not tool outputs.
+        s = lcode.Session(self._agentic_args())
+        s.messages.append({"role": "user", "content": "task"})
+        for _ in range(10):
+            s.messages += [{"role": "assistant", "content": "",
+                            "tool_calls": [tc("run_shell", command="Y" * 2000)]},
+                           {"role": "tool", "tool_name": "run_shell", "content": "ok"}]
+        s.last_prompt_tokens = 900
+        s.compact()
+        cmds = [tc_["function"]["arguments"].get("command", "")
+                for m in s.messages if m["role"] == "assistant"
+                for tc_ in (m.get("tool_calls") or [])]
+        self.assertTrue(any(c.endswith("…(trimmed)") for c in cmds), "old tool-call args must be capped")
+        self.assertTrue(any(c == "Y" * 2000 for c in cmds), "recent tool-call args kept in full")
+
+    def test_compact_drop_oldest_preserves_task(self):
+        # When there is nothing left to trim, the oldest block is dropped but system + task survive.
+        s = lcode.Session(self._agentic_args())
+        s.messages.append({"role": "user", "content": "the original task"})
+        for _ in range(20):  # already-trimmed history: shrink finds nothing to free
+            s.messages += [{"role": "assistant", "content": "ok"},
+                           {"role": "tool", "tool_name": "x", "content": "[earlier tool output omitted, was 9 chars]"}]
+        before = len(s.messages)
+        s.last_prompt_tokens = 900
+        s.compact()
+        self.assertLess(len(s.messages), before, "drop-oldest must shrink the history")
+        self.assertEqual(s.messages[0]["role"], "system")
+        users = [m["content"] for m in s.messages if m["role"] == "user"]
+        self.assertIn("the original task", users)             # task preserved
+        self.assertIn("[earlier conversation removed due to the context limit]", users)
+
+    def test_compact_reinjects_findings_after_shrink(self):
+        args = self._agentic_args()
+        with open(os.path.join(args.dir, lcode.FINDINGS_FILE), "w") as f:
+            f.write("confirmed: it is Dijkstra")
+        s = lcode.Session(args)
+        s.messages.append({"role": "user", "content": "task"})
+        for _ in range(10):
+            s.messages += [{"role": "assistant", "content": "", "tool_calls": [tc("read_file", path="x")]},
+                           {"role": "tool", "tool_name": "read_file", "content": "X" * 3000}]
+        s.last_prompt_tokens = 900
+        s.compact()
+        pinned = [m for m in s.messages if m["role"] == "user" and m["content"].startswith(lcode.FINDINGS_TAG)]
+        self.assertEqual(len(pinned), 1, "findings.md must be pinned back exactly once after compaction")
+        self.assertIn("Dijkstra", pinned[0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

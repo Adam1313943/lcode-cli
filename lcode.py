@@ -31,8 +31,10 @@ from html.parser import HTMLParser
 VERSION = "0.4"
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build"}
 MAX_TOOL_CHARS = 5000          # max chars per tool output (~1.5-2K tokens); for bigger output use run_shell_to_file
-OLD_TOOL_KEEP_TURNS = 2        # keep full tool output for this many recent turns when compacting
-MAX_STEPS = 40                 # max model calls per user request
+OLD_TOOL_KEEP_TURNS = 2        # keep full tool output for this many recent user turns when compacting
+KEEP_RECENT_MSGS = 12          # fallback window: keep this many trailing messages in full when user turns are few
+OLD_ARG_CAP = 400              # cap on each old assistant message's text / tool-call argument when compacting
+MAX_STEPS = 40                 # default max model calls per user request (override with --max-steps)
 COMPACT_RATIO = 0.75           # compact history once prompt tokens exceed this fraction of the context
 
 # ---------- terminal output ----------
@@ -636,30 +638,75 @@ class Session:
         self.messages.insert(1, {"role": "user",
                                  "content": f"{FINDINGS_TAG}, continue from it — don't re-dig confirmed facts):\n{txt}"})
 
-    # compact: first replace old tool output with a summary; if still too big, drop the oldest turn;
-    # after compacting, pin findings.md back
+    # compact: shrink old messages (omit old tool output, cap old reasoning / tool-call args) keeping
+    # the system prompt, the first user message (the task) and a recent tail in full; if there is
+    # nothing left to shrink, drop the oldest block. findings.md is pinned back afterwards.
     def compact(self, force=False):
         limit = self.args.ctx * COMPACT_RATIO
         if not force and self.last_prompt_tokens < limit:
             return
         self._strip_findings()
         user_idx = [i for i, m in enumerate(self.messages) if m["role"] == "user"]
-        keep_from = user_idx[-OLD_TOOL_KEEP_TURNS] if len(user_idx) >= OLD_TOOL_KEEP_TURNS else 1
-        saved = 0
-        for m in self.messages[1:keep_from]:
-            if m["role"] == "tool" and not m["content"].startswith("[earlier tool output omitted"):
-                saved += len(m["content"])
-                m["content"] = f"[earlier tool output omitted, was {len(m['content'])} chars]"
+        # Keep full detail for the most recent user turns. A single -p agentic run has only one user
+        # message, so fall back to a trailing-message window — otherwise nothing would ever be freed.
+        if len(user_idx) >= OLD_TOOL_KEEP_TURNS:
+            keep_from = user_idx[-OLD_TOOL_KEEP_TURNS]
+        else:
+            keep_from = max(1, len(self.messages) - KEEP_RECENT_MSGS)
+        saved = self._shrink_old(1, keep_from)
         if saved:
-            print(dim(f"  ⟲ context near limit; omitted earlier tool output ({saved} chars)"))
-        elif len(user_idx) > 1:
-            cut = user_idx[1]
-            dropped = len(self.messages[1:cut])
-            self.messages = [self.messages[0],
-                             {"role": "user", "content": "[earlier conversation removed due to the context limit]"},
-                             {"role": "assistant", "content": "Understood."}] + self.messages[cut:]
-            print(dim(f"  ⟲ context near limit; removed the oldest turn ({dropped} messages)"))
+            print(dim(f"  ⟲ context near limit; trimmed earlier history ({saved} chars)"))
+        else:
+            dropped = self._drop_oldest()
+            if dropped:
+                print(dim(f"  ⟲ context near limit; removed the oldest turn ({dropped} messages)"))
         self._inject_findings()
+
+    def _shrink_old(self, start, stop):
+        """In messages[start:stop], omit tool outputs and cap long assistant text / tool-call argument
+        strings. Leaves user messages (incl. the task) and message structure intact. Returns chars freed."""
+        saved = 0
+        for m in self.messages[start:stop]:
+            role = m.get("role")
+            if role == "tool":
+                c = m.get("content") or ""
+                if not c.startswith("[earlier tool output omitted"):
+                    saved += len(c)
+                    m["content"] = f"[earlier tool output omitted, was {len(c)} chars]"
+            elif role == "assistant":
+                c = m.get("content")
+                if isinstance(c, str) and len(c) > OLD_ARG_CAP:
+                    saved += len(c) - OLD_ARG_CAP
+                    m["content"] = c[:OLD_ARG_CAP] + " …(trimmed)"
+                for tc in m.get("tool_calls") or []:
+                    fa = (tc.get("function") or {}).get("arguments")
+                    if isinstance(fa, dict):
+                        for k, v in list(fa.items()):
+                            if isinstance(v, str) and len(v) > OLD_ARG_CAP:
+                                saved += len(v) - OLD_ARG_CAP
+                                fa[k] = v[:OLD_ARG_CAP] + " …(trimmed)"
+                    elif isinstance(fa, str) and len(fa) > OLD_ARG_CAP:
+                        saved += len(fa) - OLD_ARG_CAP
+                        tc["function"]["arguments"] = fa[:OLD_ARG_CAP] + " …(trimmed)"
+        return saved
+
+    def _drop_oldest(self):
+        """Drop the oldest messages, preserving the system prompt, the first user message (the task)
+        and a recent tail cut at an assistant boundary (so no tool result is left orphaned). Returns
+        the number of messages removed (0 if it could not shrink)."""
+        before = len(self.messages)
+        first_user = next((i for i in range(1, before) if self.messages[i]["role"] == "user"), None)
+        head = [self.messages[0]] + ([self.messages[first_user]] if first_user is not None else [])
+        window = max((first_user or 0) + 1, before - KEEP_RECENT_MSGS)
+        cut = next((i for i in range(window, before) if self.messages[i]["role"] == "assistant"), None)
+        if cut is None:
+            return 0
+        new = head + [{"role": "user", "content": "[earlier conversation removed due to the context limit]"}] \
+            + self.messages[cut:]
+        if len(new) >= before:
+            return 0
+        self.messages = new
+        return before - len(new)
 
     def call_model(self):
         body = {"model": self.args.model, "messages": self.messages, "tools": tool_schemas(self.web),
@@ -755,7 +802,8 @@ class Session:
     def handle(self, text):
         self.messages.append({"role": "user", "content": text})
         recent = []
-        for _ in range(MAX_STEPS):
+        max_steps = getattr(self.args, "max_steps", MAX_STEPS)
+        for _ in range(max_steps):
             self.compact()
             msg, reason = self.call_model()
             self.messages.append(msg)
@@ -774,7 +822,7 @@ class Session:
                     return
                 name, out = self.run_tool(call)
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})
-        print(yellow(f"  ⚠ reached the per-request limit of {MAX_STEPS} steps; stopping here. "
+        print(yellow(f"  ⚠ reached the per-request limit of {max_steps} steps; stopping here. "
                      "Type \"continue\" to keep going."))
 
     def stats(self):
@@ -806,6 +854,8 @@ def main():
     ap.add_argument("--think", default="low", help="false / low / medium / xhigh (default low)")
     ap.add_argument("--ctx", type=int, default=32768, help="context length (default 32768)")
     ap.add_argument("--max-out", type=int, default=16384, help="max output tokens, including thinking (default 16384)")
+    ap.add_argument("--max-steps", type=int, default=MAX_STEPS,
+                    help=f"max model calls per request (default {MAX_STEPS})")
     ap.add_argument("--dir", default=os.getcwd(), help="project root (default: current folder)")
     ap.add_argument("--yolo", action="store_true", help="never ask before writing files or running commands "
                                                         "(only use in a throwaway folder)")
