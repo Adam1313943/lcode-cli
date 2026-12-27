@@ -57,6 +57,8 @@ lcode keeps the overhead minimal so a small model can actually get work done:
   status bar showing the model and context use. Pasting multi-line text is handled safely.
 - **Persistent sessions:** every turn is saved under `~/.local/share/lcode/sessions/`; `/resume`
   lists and reloads a past conversation, and `/export [path]` writes it to Markdown.
+- **Optional remote-terminal bridge** for a web/mobile UI (DevilShell / Claude Web); off unless
+  opted in via environment variables — see [Remote-terminal integration](#remote-terminal-integration-devilshell--claude-web).
 
 ## Requirements
 
@@ -150,6 +152,37 @@ is running to interrupt it, and `Ctrl-D` to quit.
 Drop an `LCODE.md` in your project root and it is appended to the system prompt on every run — a
 place for repo-specific conventions, build/test commands, or task instructions. Keep it short
 (it's truncated at ~6000 chars).
+
+## Remote-terminal integration (DevilShell / Claude Web)
+
+lcode has an optional bridge so a remote-terminal UI — such as
+[DevilShell](https://relay.momosoft.one) / "Claude Web" — can show the live conversation and push a
+notification when a turn finishes or lcode is waiting for you. **It is completely inert unless three
+environment variables are set**, so a normal local run never touches the network for this.
+
+Set these in the terminal that launches lcode (either the `CLAUDE_WEB_*` or the `DEVILSHELL_*` name
+works; the host UI normally sets them for you):
+
+| Variable | Purpose |
+|----------|---------|
+| `CLAUDE_WEB_SESSION_ID` / `DEVILSHELL_SESSION_ID` | the UI's id for this terminal session |
+| `CLAUDE_WEB_NOTIFY_URL` / `DEVILSHELL_NOTIFY_URL` | where to POST events (expected to be **local**) |
+| `CLAUDE_WEB_HOOK_SECRET` / `CLAUDE_WEB_HOOK_ID` / `DEVILSHELL_HOOK_SECRET` / `DEVILSHELL_HOOK_ID` | shared secret, sent as a request header |
+
+When all three are present, lcode:
+
+- **writes a JSONL transcript** next to the session file
+  (`~/.local/share/lcode/sessions/<id>.jsonl`, one event per line: user / assistant / tool / result
+  / busy / compact) for the UI to render; and
+- **POSTs a small notification** to the notify URL on three events — `start` (session opened or
+  resumed), `stop` (a turn finished), and `notification` (waiting for a y/N approval or input).
+
+**Privacy:** the POST body carries only `{sessionId, event, tool, transcript, cwd, pid}` — i.e. the
+transcript's local *file path*, never the conversation text; the transcript itself stays on disk.
+The notify URL is treated as local (the proxy is bypassed), the secret is read from the environment
+(nothing is hard-coded), and every send happens on a background thread and fails silently, so the
+bridge can never slow down or break lcode. In a remote/SSH terminal it also sets
+`PROMPT_TOOLKIT_NO_CPR=1` to avoid a cursor-position echo that could corrupt a y/N answer.
 
 ## Tests
 
