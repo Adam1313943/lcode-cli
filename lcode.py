@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import ipaddress
+import threading
 import socket
 import time
 import urllib.error
@@ -28,7 +29,7 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
-VERSION = "0.4"
+VERSION = "0.5"
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build"}
 MAX_TOOL_CHARS = 5000          # max chars per tool output (~1.5-2K tokens); for bigger output use run_shell_to_file
 OLD_TOOL_KEEP_TURNS = 2        # keep full tool output for this many recent user turns when compacting
@@ -53,6 +54,110 @@ def yellow(s): return c("33", s)
 def cyan(s): return c("36", s)
 
 
+# ---------- DevilShell integration ----------
+def _env(*names):
+    for n in names:
+        if os.environ.get(n):
+            return os.environ[n]
+    return ""
+
+
+# In a remote terminal (DevilShell, ssh) the reply to prompt_toolkit's cursor-position query
+# (ESC[6n) can arrive after the prompt has closed. The terminal then echoes it as "^[[24;1R",
+# and the next y/N answer reads "\x1b[24;1Ry", which counts as "no". Don't ask in those terminals.
+if _env("CLAUDE_WEB_SESSION_ID", "DEVILSHELL_SESSION_ID", "SSH_CONNECTION"):
+    os.environ.setdefault("PROMPT_TOOLKIT_NO_CPR", "1")
+
+
+class Bridge:
+    """Writes a JSONL transcript (one event per line) for DevilShell's chat view and, when lcode runs
+    in a DevilShell terminal, tells DevilShell when a turn ends or lcode needs an answer (push
+    notifications). Every failure is silent: this must never break lcode."""
+
+    def __init__(self):
+        self.session = _env("CLAUDE_WEB_SESSION_ID", "DEVILSHELL_SESSION_ID")
+        self.url = _env("CLAUDE_WEB_NOTIFY_URL", "DEVILSHELL_NOTIFY_URL")
+        self.secret = _env("CLAUDE_WEB_HOOK_SECRET", "CLAUDE_WEB_HOOK_ID", "DEVILSHELL_HOOK_SECRET", "DEVILSHELL_HOOK_ID")
+        self.active = bool(self.session and self.url and self.secret)
+        self.path = None
+        self.cwd = None
+        self.n = 0
+        self.threads = []
+
+    def start(self, sid, cwd, messages=None):
+        """Point at the transcript of session `sid`; a resumed session without one gets it rebuilt from `messages`.
+        Only inside a DevilShell terminal: elsewhere nothing reads it."""
+        if not self.active:
+            return
+        self.path = os.path.join(SESSIONS_DIR, sid + ".jsonl")
+        self.cwd = cwd
+        if messages and not os.path.exists(self.path):
+            self._backfill(messages)
+        self.notify("start")
+
+    def log(self, **event):
+        if not self.path:
+            return
+        event["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def tool_id(self):
+        self.n += 1
+        return f"{time.strftime('%H%M%S')}-{self.n}"
+
+    @staticmethod
+    def short_args(args):
+        return {k: (v[:2000] if isinstance(v, str) else v) for k, v in (args or {}).items()
+                if k not in ("content", "new_string", "old_string")} if isinstance(args, dict) else {}
+
+    def _backfill(self, messages):
+        pending = []
+        for m in messages:
+            role, content = m.get("role"), m.get("content")
+            if role == "user" and isinstance(content, str) and not content.startswith(FINDINGS_TAG):
+                self.log(type="user", id=self.tool_id(), text=content)
+            elif role == "assistant":
+                if content:
+                    self.log(type="assistant", id=self.tool_id(), text=content)
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function", tc)
+                    tid = self.tool_id()
+                    pending.append(tid)
+                    self.log(type="tool", id=tid, name=fn.get("name"), args=self.short_args(fn.get("arguments")))
+            elif role == "tool" and pending:
+                self.log(type="result", id=pending.pop(0), text=str(content or "")[:4000])
+
+    def notify(self, event):
+        """event: start (new/resumed session), stop (turn finished), notification (waiting for an answer)."""
+        if not self.active:
+            return
+        body = json.dumps({"sessionId": self.session, "event": event, "tool": "lcode", "transcript": self.path,
+                           "cwd": self.cwd, "pid": os.getpid()}).encode()
+        headers = {"Content-Type": "application/json", "X-Claude-Web-Hook": self.secret, "X-DevilShell-Hook": self.secret}
+
+        def send():
+            try:
+                # the URL is local; never send it through HTTP_PROXY
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                opener.open(urllib.request.Request(self.url, body, headers), timeout=2.5).close()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=send, daemon=True)
+        t.start()
+        self.threads = [x for x in self.threads if x.is_alive()] + [t]
+
+    def flush(self):
+        """Wait (briefly) for notifications still being sent, so they aren't lost when lcode exits."""
+        for t in self.threads:
+            t.join(2.5)
+
+
 # ---------- tools ----------
 class ToolError(Exception):
     pass
@@ -75,6 +180,7 @@ class Tools:
         self.root = os.path.realpath(root)
         self.approve_all = approve_all
         self.sandbox = sandbox
+        self.on_ask = None   # called right before asking the user (DevilShell turns it into a notification)
 
     # every path is confined under root (including symlink resolution)
     def _path(self, p):
@@ -91,6 +197,8 @@ class Tools:
     def _confirm(self, question):
         if self.approve_all:
             return True
+        if self.on_ask:
+            self.on_ask()
         try:
             ans = input(yellow(f"  ? {question} [y/N/a=allow all later] ")).strip().lower()
         except EOFError:
@@ -615,6 +723,8 @@ class Session:
         self.think = {"true": True, "false": False}.get(args.think, args.think)
         self.total = {"prompt": 0, "output": 0, "calls": 0, "seconds": 0.0}
         self.last_prompt_tokens = 0
+        self.bridge = Bridge()
+        self.tools.on_ask = lambda: self.bridge.notify("notification")
 
     # pin findings.md right after the system prompt so compaction can't drop it (findings = the model's long-term memory)
     def _strip_findings(self):
@@ -656,10 +766,12 @@ class Session:
         saved = self._shrink_old(1, keep_from)
         if saved:
             print(dim(f"  ⟲ context near limit; trimmed earlier history ({saved} chars)"))
+            self.bridge.log(type="compact")
         else:
             dropped = self._drop_oldest()
             if dropped:
                 print(dim(f"  ⟲ context near limit; removed the oldest turn ({dropped} messages)"))
+                self.bridge.log(type="compact")
         self._inject_findings()
 
     def _shrink_old(self, start, stop):
@@ -800,6 +912,19 @@ class Session:
         return name, out
 
     def handle(self, text):
+        b = self.bridge
+        b.log(type="user", id=b.tool_id(), text=text)
+        b.log(type="busy", on=True)
+        done = False
+        try:
+            self._handle(text)
+            done = True
+        finally:
+            b.log(type="busy", on=False)
+            if done:
+                b.notify("stop")
+
+    def _handle(self, text):
         self.messages.append({"role": "user", "content": text})
         recent = []
         max_steps = getattr(self.args, "max_steps", MAX_STEPS)
@@ -807,6 +932,8 @@ class Session:
             self.compact()
             msg, reason = self.call_model()
             self.messages.append(msg)
+            if msg.get("content"):
+                self.bridge.log(type="assistant", id=self.bridge.tool_id(), text=msg["content"])
             calls = msg.get("tool_calls") or []
             if not calls:
                 if reason == "length" and not msg["content"]:
@@ -820,7 +947,11 @@ class Session:
                     print(yellow("  ⚠ the model made the same tool call 3 times in a row; stopping. "
                                  "Give it more direction."))
                     return
+                fn = call.get("function", {})
+                tid = self.bridge.tool_id()
+                self.bridge.log(type="tool", id=tid, name=fn.get("name"), args=Bridge.short_args(fn.get("arguments")))
                 name, out = self.run_tool(call)
+                self.bridge.log(type="result", id=tid, text=out[:4000], error=out.startswith("error"))
                 self.messages.append({"role": "tool", "tool_name": name, "content": out})
         print(yellow(f"  ⚠ reached the per-request limit of {max_steps} steps; stopping here. "
                      "Type \"continue\" to keep going."))
@@ -833,17 +964,221 @@ class Session:
 
 HELP = """Commands:
   /think false|low|medium|xhigh   switch thinking effort
+  /model [name]                   show models / switch the active Ollama model
   /clear                          clear the conversation (keep the system prompt)
   /compact                        compact history now
   /verify                         have the model adversarially re-check its last conclusions, dropping unsupported claims
   /tokens                         show token stats
+  /export [path]                  write the conversation to a Markdown file
+  /resume                         list saved sessions and reload one
   /exit                           quit (Ctrl-D also works)
-Press Ctrl-C while running to interrupt the current response."""
+Editing: Enter sends · Alt+Enter inserts a newline · ↑/↓ recall history · Tab completes commands.
+Press Ctrl-C to cancel the current line (while running, it interrupts the response)."""
 
 VERIFY_PROMPT = ("Adversarially re-check every conclusion you just gave: re-verify each claim by actually running a "
                  "command (grep / monodis / read_file, etc.) and attach the reproducing evidence command. Any claim "
                  "you cannot reproduce or back with evidence: drop it or mark it \"(unverified)\" — do not keep it as "
                  "fact. Finally, re-summarize keeping only evidence-backed conclusions.")
+
+
+# ---------- interactive input & session persistence ----------
+LCODE_HOME = os.path.expanduser("~/.local/share/lcode")
+SESSIONS_DIR = os.path.join(LCODE_HOME, "sessions")
+HISTORY_FILE = os.path.join(LCODE_HOME, "history")
+SLASH_COMMANDS = ["/help", "/think", "/model", "/clear", "/compact", "/verify",
+                  "/tokens", "/export", "/resume", "/exit", "/quit"]
+
+
+def ollama_models(host):
+    """Model names Ollama currently has, or [] if it can't be reached."""
+    try:
+        with urllib.request.urlopen(host.rstrip("/") + "/api/tags", timeout=5) as r:
+            data = json.load(r)
+        return sorted(m["name"] for m in data.get("models", []) if m.get("name"))
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        return []
+
+
+def model_known(name, avail):
+    """True if `name` matches an installed model. Ollama treats a bare name as ':latest',
+    and /api/tags reports the ':latest' form, so compare with the tag normalised."""
+    norm = lambda n: n if ":" in n else n + ":latest"
+    return norm(name) in {norm(m) for m in avail}
+
+
+def _first_user_text(messages):
+    for m in messages:
+        if (m.get("role") == "user" and isinstance(m.get("content"), str)
+                and not m["content"].startswith(FINDINGS_TAG)):
+            return m["content"]
+    return ""
+
+
+def save_session(s, sid):
+    """Persist the whole conversation so /resume can reload it next time."""
+    try:
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+        data = {"id": sid, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "model": s.args.model, "think": s.think, "ctx": s.args.ctx,
+                "dir": s.tools.root, "messages": s.messages, "total": s.total,
+                "last_prompt_tokens": s.last_prompt_tokens}
+        path = os.path.join(SESSIONS_DIR, sid + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass  # a failed save must never break the REPL
+
+
+def list_sessions(limit=20):
+    if not os.path.isdir(SESSIONS_DIR):
+        return []
+    out = []
+    for fn in sorted(os.listdir(SESSIONS_DIR), reverse=True):
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(SESSIONS_DIR, fn), encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if len(d.get("messages", [])) > 1:   # skip empty sessions
+            out.append(d)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def export_markdown(s, path):
+    lines = [f"# lcode conversation — {s.args.model}", "", f"_{time.strftime('%Y-%m-%d %H:%M:%S')} · {s.tools.root}_", ""]
+    for m in s.messages:
+        role, content = m.get("role"), m.get("content")
+        if role == "system" or (isinstance(content, str) and content.startswith(FINDINGS_TAG)):
+            continue
+        if role == "user":
+            lines += ["## 🧑 User", "", content or "", ""]
+        elif role == "assistant":
+            if content:
+                lines += ["## 🤖 Assistant", "", content, ""]
+            for tc in m.get("tool_calls", []) or []:
+                fn = tc.get("function", tc)
+                lines += [f"- 🔧 `{fn.get('name')}(" + ", ".join(f"{k}={v!r}" for k, v in (fn.get('arguments') or {}).items()) + ")`"]
+            if m.get("tool_calls"):
+                lines.append("")
+        elif role == "tool":
+            body = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            lines += [f"<details><summary>↳ {m.get('tool_name', 'tool')} output</summary>", "", "```", body, "```", "", "</details>", ""]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+def _make_pt_reader(s):
+    """Rich multi-line editor via prompt_toolkit (Enter sends, Alt+Enter newline)."""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.styles import Style
+
+    os.makedirs(LCODE_HOME, exist_ok=True)
+
+    class SlashCompleter(Completer):
+        def get_completions(self, document, complete_event):
+            t = document.text_before_cursor
+            if t.startswith("/") and " " not in t and "\n" not in t:
+                for cmd in SLASH_COMMANDS:
+                    if cmd.startswith(t):
+                        yield Completion(cmd, start_position=-len(t))
+
+    kb = KeyBindings()
+
+    @kb.add("enter")
+    def _(event):
+        buf = event.current_buffer
+        if buf.complete_state and buf.complete_state.current_completion:
+            buf.apply_completion(buf.complete_state.current_completion)   # a completion is highlighted → accept it
+        elif buf.complete_state:
+            buf.cancel_completion()                                        # menu open, nothing picked → just close it
+        else:
+            buf.validate_and_handle()                                      # otherwise Enter sends
+
+    @kb.add("escape", "enter")
+    def _(event):
+        event.current_buffer.insert_text("\n")
+
+    @kb.add("up")
+    def _(event):
+        buf = event.current_buffer
+        buf.history_backward(count=event.arg) if buf.document.cursor_position_row == 0 else buf.cursor_up(count=event.arg)
+
+    @kb.add("down")
+    def _(event):
+        buf = event.current_buffer
+        (buf.history_forward(count=event.arg) if buf.document.cursor_position_row == buf.document.line_count - 1
+         else buf.cursor_down(count=event.arg))
+
+    def toolbar():
+        think = s.think if s.think not in (True, False) else ("on" if s.think else "off")
+        pct = int(100 * s.last_prompt_tokens / s.args.ctx) if s.args.ctx else 0
+        return HTML(f" <b>{s.args.model}</b>  think={think}  ctx ~{pct}%   ·   Enter 送出 · Alt+Enter 換行 · /help")
+
+    session = PromptSession(history=FileHistory(HISTORY_FILE), completer=SlashCompleter(),
+                            complete_while_typing=True, multiline=True, key_bindings=kb,
+                            bottom_toolbar=toolbar)
+    style = Style.from_dict({"prompt": "bold"})
+    return lambda: session.prompt([("class:prompt", "› ")], style=style)
+
+
+def _make_readline_reader():
+    """Fallback reader: fixed input() (ANSI wrapped for correct redraw) + Tab completion + \\-continuation."""
+    try:
+        import readline
+    except ImportError:
+        readline = None
+    if readline is not None:
+        try:
+            os.makedirs(LCODE_HOME, exist_ok=True)
+            readline.read_history_file(HISTORY_FILE)
+        except (OSError, ValueError):
+            pass
+
+        def completer(text, state):
+            if not text.startswith("/"):
+                return None
+            matches = [c for c in SLASH_COMMANDS if c.startswith(text)]
+            return (matches[state] + " ") if state < len(matches) else None
+
+        readline.set_completer(completer)
+        readline.set_completer_delims(" \t\n")
+        readline.parse_and_bind("bind ^I rl_complete" if "libedit" in (readline.__doc__ or "") else "tab: complete")
+
+    def read():
+        print()  # spacing line printed normally, never inside the readline prompt (avoids width miscalc)
+        prompt = "\001\033[1m\002› \001\033[0m\002" if TTY else "› "
+        cont = "\001\033[2m\002… \001\033[0m\002" if TTY else "… "
+        parts = [input(prompt)]
+        while parts[-1].endswith("\\"):            # trailing backslash = keep typing on the next line
+            parts[-1] = parts[-1][:-1]
+            parts.append(input(cont))
+        text = "\n".join(parts)
+        if readline is not None:
+            try:
+                readline.write_history_file(HISTORY_FILE)
+            except OSError:
+                pass
+        return text
+    return read
+
+
+def make_reader(s):
+    if TTY:
+        try:
+            return _make_pt_reader(s)
+        except Exception:
+            pass   # prompt_toolkit missing or unusable → fall back to readline
+    return _make_readline_reader()
 
 
 def main():
@@ -886,48 +1221,105 @@ def main():
         except RuntimeError as e:
             print(red(f"  model error: {e}"))
 
+    sid = [time.strftime("%Y%m%d-%H%M%S")]   # list so /resume and /clear can rebind it
+    s.bridge.start(sid[0], s.tools.root)
     if args.prompt:
         run(args.prompt)
         print(dim("  " + s.stats()))
+        s.bridge.flush()
         return
 
-    try:
-        import readline  # noqa: F401  enables arrow keys and history for input
-    except ImportError:
-        pass
+    reader = make_reader(s)
     print(dim("Type /help for commands"))
     while True:
         try:
-            text = input(bold("\n› ")).strip()
-        except (EOFError, KeyboardInterrupt):
+            text = reader().strip()
+        except KeyboardInterrupt:
+            continue          # Ctrl-C clears the current line
+        except EOFError:
             print()
-            break
+            break             # Ctrl-D quits
         if not text:
             continue
-        if text in ("/exit", "/quit"):
+        cmd = text.split(maxsplit=1)[0]
+        arg = text[len(cmd):].strip()
+        if cmd in ("/exit", "/quit"):
             break
-        if text == "/help":
+        elif cmd == "/help":
             print(HELP)
-        elif text.startswith("/think"):
-            v = text.split(maxsplit=1)[1] if " " in text else ""
-            if v in ("false", "low", "medium", "xhigh", "true"):
-                s.think = {"true": True, "false": False}.get(v, v)
-                print(dim(f"  thinking effort: {v}"))
+        elif cmd == "/think":
+            if arg in ("false", "low", "medium", "xhigh", "true"):
+                s.think = {"true": True, "false": False}.get(arg, arg)
+                print(dim(f"  thinking effort: {arg}"))
             else:
                 print("Usage: /think false|low|medium|xhigh")
-        elif text == "/clear":
+        elif cmd == "/model":
+            if not arg:
+                print(dim(f"  current model: {s.args.model}"))
+                avail = ollama_models(args.host)
+                if avail:
+                    print(dim("  available: " + ", ".join(avail)))
+                print(dim("  usage: /model <name>"))
+            else:
+                avail = ollama_models(args.host)
+                if avail and not model_known(arg, avail):
+                    print(yellow(f"  '{arg}' is not in Ollama's model list — switching anyway (it will be pulled/loaded on next use)."))
+                s.args.model = arg
+                print(dim(f"  model → {arg}"))
+        elif cmd == "/clear":
             s.messages = s.messages[:1]
             s.last_prompt_tokens = 0
+            sid[0] = time.strftime("%Y%m%d-%H%M%S")   # a new conversation (the old one stays in /resume)
+            s.bridge.start(sid[0], s.tools.root)
             print(dim("  conversation cleared"))
-        elif text == "/compact":
+        elif cmd == "/compact":
             s.compact(force=True)
-        elif text == "/verify":
+        elif cmd == "/verify":
             run(VERIFY_PROMPT)
-        elif text == "/tokens":
+        elif cmd == "/tokens":
             print(dim("  " + s.stats()))
+        elif cmd == "/export":
+            path = os.path.abspath(arg) if arg else os.path.join(s.tools.root, f"lcode-{sid[0]}.md")
+            try:
+                export_markdown(s, path)
+                print(dim(f"  exported conversation to {path}"))
+            except OSError as e:
+                print(red(f"  could not write {path}: {e}"))
+        elif cmd == "/resume":
+            sessions = list_sessions()
+            if not sessions:
+                print(dim("  no saved sessions yet."))
+            else:
+                for i, d in enumerate(sessions, 1):
+                    snip = _first_user_text(d.get("messages", [])).replace("\n", " ")[:56]
+                    print(dim(f"  {i:2}. {d.get('updated', '?')}  {d.get('model', '?'):22} {d.get('dir', '?')}  — {snip}"))
+                try:
+                    pick = input("  resume which? [number, blank to cancel] ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    pick = ""
+                if pick.isdigit() and 1 <= int(pick) <= len(sessions):
+                    d = sessions[int(pick) - 1]
+                    s.messages = d["messages"]
+                    s.args.model = d.get("model", s.args.model)
+                    s.think = d.get("think", s.think)
+                    s.total = d.get("total", s.total)
+                    s.last_prompt_tokens = d.get("last_prompt_tokens", 0)
+                    sid[0] = d["id"]
+                    s.bridge.start(sid[0], s.tools.root, s.messages)
+                    if d.get("dir") and d["dir"] != s.tools.root:
+                        print(yellow(f"  note: this session was recorded in {d['dir']}, but tools act on {s.tools.root}."))
+                    print(dim(f"  resumed {d['id']} · {len(s.messages) - 1} messages · model {s.args.model}"))
+                else:
+                    print(dim("  cancelled"))
+        elif cmd.startswith("/"):
+            print(dim(f"  unknown command: {cmd}  (/help for the list)"))
+            continue
         else:
             run(text)
+        if len(s.messages) > 1:
+            save_session(s, sid[0])
     print(dim(s.stats()))
+    s.bridge.flush()
 
 
 if __name__ == "__main__":

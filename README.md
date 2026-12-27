@@ -5,8 +5,10 @@ A tiny, single-file coding-assistant CLI for **local** LLMs. It gives a model ru
 shell commands — with a lean prompt, a fixed context window, and tight control over tokens.
 
 It is built for small local models (7B–30B class) on modest hardware, where every token of context
-and every second of prompt processing matters. No framework, **no dependencies** — just the Python
-standard library and one file.
+and every second of prompt processing matters. No framework and **no required dependencies** — just
+the Python standard library and one file. (One *optional* dependency, `prompt_toolkit`, upgrades the
+interactive prompt to a Claude-Code-style multi-line editor; without it, lcode falls back to a plain
+`readline` prompt and still works.)
 
 ```
 $ lcode -p "find and fix the failing test"
@@ -50,12 +52,29 @@ lcode keeps the overhead minimal so a small model can actually get work done:
   system prompt and survive history compaction.
 - **`LCODE.md` project notes:** if present in the project root, it's appended to the system prompt.
 - **Two modes:** an interactive REPL, or one-shot `-p "..."`.
+- **Claude-Code-style editing** (interactive REPL, needs `prompt_toolkit`): multi-line input
+  (`Enter` sends, `Alt+Enter` adds a newline), `↑`/`↓` history, `Tab` command completion, and a
+  status bar showing the model and context use. Pasting multi-line text is handled safely.
+- **Persistent sessions:** every turn is saved under `~/.local/share/lcode/sessions/`; `/resume`
+  lists and reloads a past conversation, and `/export [path]` writes it to Markdown.
 
 ## Requirements
 
-- Python 3.8+ (standard library only).
+- Python 3.8+ (standard library only for the core; `prompt_toolkit` optional for the rich editor).
 - [Ollama](https://ollama.com) running locally, with a model that supports tool calling
   (e.g. `qwen3`, `llama3.1`, `mistral-nemo`, …).
+
+For the Claude-Code-style multi-line editor, install `prompt_toolkit` — ideally in a dedicated venv
+so it stays available even when lcode is run under `python3 -I` (isolated mode, which ignores
+user/`PYTHONPATH` site-packages):
+
+```sh
+python3 -m venv ~/.local/share/lcode/venv
+~/.local/share/lcode/venv/bin/pip install prompt_toolkit
+# then run lcode with that interpreter, e.g. ~/.local/share/lcode/venv/bin/python3 -I lcode.py
+```
+
+Without it, the interactive prompt falls back to plain `readline` (single line + `\`-continuation).
 
 ## Install
 
@@ -112,14 +131,19 @@ lcode --yolo --sandbox
 
 ```
 /think false|low|medium|xhigh   switch thinking effort
+/model [name]                   show models / switch the active Ollama model
 /clear                          clear the conversation (keep the system prompt)
 /compact                        compact history now
 /verify                         adversarially re-check the last conclusions, dropping unsupported claims
 /tokens                         show token stats
+/export [path]                  write the conversation to a Markdown file
+/resume                         list saved sessions and reload one
 /exit                           quit (Ctrl-D also works)
 ```
 
-Press `Ctrl-C` while a response is running to interrupt it.
+In the editor, `Enter` sends and `Alt+Enter` inserts a newline; `↑`/`↓` recall history and `Tab`
+completes a leading `/command`. Press `Ctrl-C` to cancel the current line; press it while a response
+is running to interrupt it, and `Ctrl-D` to quit.
 
 ### Project notes: `LCODE.md`
 
